@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<robot name="plate_macro" xmlns:xacro="http://www.ros.org/wiki/xacro">
+<xacro:macro name="plate" params="parent_link id x y z roll pitch yaw">
+    <link name="plate_${id}_${parent_link}">
+        <visual>
+          <origin xyz="${x} ${y} ${z}" rpy="${roll} ${pitch} ${yaw}" />
+          <geometry>
+              <cylinder radius="0.01" length="0.0001"/>
+          </geometry>
+          <material name="${parent_link}_material"/>
+        </visual>
+        <collision>
+          <origin xyz="${x} ${y} ${z}" rpy="${roll} ${pitch} ${yaw}" />
+            <geometry>
+              <cylinder radius="0.01" length="0.0001"/>
+           </geometry>
+          <material name="${parent_link}_material"/>
+        </collision>
+        <inertial>
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+            <mass value="0.0000000000001" />
+            <inertia ixx="1e-10" ixy="0" ixz="0" iyy="1e-10" iyz="0" izz="1e-10" />
+        </inertial>
+    </link>
+
+    <joint name="plate_${id}_${parent_link}_joint" type="fixed">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <parent link="${parent_link}" />
+      <child link="plate_${id}_${parent_link}" />
+    </joint>
+</xacro:macro>
+</robot>
