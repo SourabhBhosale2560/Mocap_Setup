@@ -108,6 +108,7 @@ class Mocap:
         self.client = NatNetClient(server_ip_address=server, local_ip_address=local,
                                    use_multicast=multicast)
         self.body, self.id, self.names = body, None, {}
+        self.n_def, self.n_vis = None, None  # markers defined in Motive / visible this frame
         self.buf = deque(maxlen=5000)
         self.all = {}  # id -> latest sample, every rigid body
         self._dup_warned = False
@@ -120,6 +121,7 @@ class Mocap:
             self.names[rb.id_num] = rb.name
             if rb.name == self.body:
                 self.id = rb.id_num
+                self.n_def = len(getattr(rb, "markers", ()) or ()) or None
         if len(same) > 1:
             print(f"[mocap] WARNING: {len(same)} rigid bodies named '{self.body}' (ids {same}) -> rename/delete "
                   f"the extra one in Motive")
@@ -127,9 +129,12 @@ class Mocap:
     def _frame(self, f):
         now = time.monotonic()
         mine = []
+        lms = getattr(f, "labeled_markers", None)
+        if lms is not None and self.id is not None:  # model id = high 16 bits; param bit0 = occluded
+            self.n_vis = sum(1 for m in lms if (int(m.id_num) >> 16) == self.id and not (int(getattr(m, "param", 0)) & 1))
         for rb in f.rigid_bodies:
             s = (now, bool(rb.tracking_valid), np.asarray(rb.pos, float),
-                 np.asarray(rb.rot, float), float(rb.marker_error))
+                 np.asarray(rb.rot, float), float(rb.marker_error), self.n_vis)
             if rb.id_num not in self.all or s[1]:
                 self.all[rb.id_num] = s
             if rb.id_num == self.id:
@@ -271,7 +276,9 @@ def capture(a):
     grab, K, D, close = open_camera(a)
 
     with Mocap(a.server, a.local, a.body, multicast=not a.unicast) as mc:
-        print(f"[mocap] waiting for rigid body '{a.body}' ... SPACE=capture  q=quit")
+        print(f"[mocap] waiting for rigid body '{a.body}' ... SPACE=capture  q=quit"
+              + (f"  (auto every {a.auto:.1f}s at a new, still pose with >= {a.min_markers} markers)" if a.auto > 0 else ""))
+        t_last, last_n = 0.0, -1
         while True:
             img = grab()
             mc.pump()
@@ -290,14 +297,30 @@ def capture(a):
                     f"mocap: {'OK' if s[1] else 'LOST'}  err={s[4]*1e3:.2f}mm"
             ctxt = "board: --" if det is None else \
                 f"board: {len(det['ids'])} pts  rms={det['rms']:.2f}px  z={det['T_C_B'][2,3]:.2f}m"
-            for j, t in enumerate([f"samples: {k}", mtxt, ctxt]):
-                cv2.putText(vis, t, (10, 30 + 28 * j), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+            mk_ok = mc.n_vis is None or mc.n_vis >= a.min_markers
+            ktxt = f"markers: {'?' if mc.n_vis is None else mc.n_vis}/{mc.n_def or '?'} (need {a.min_markers})"
+            if mc.n_vis != last_n:
+                print(f"  [mocap] {ktxt}{'' if mk_ok else '  -> capture blocked'}")
+                last_n = mc.n_vis
+            for j, t in enumerate([f"samples: {k}", mtxt, ctxt, ktxt]):
+                cv2.putText(vis, t, (10, 30 + 28 * j), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                            (0, 255, 0) if j < 3 or mk_ok else (0, 0, 255), 2)
             cv2.imshow("calib", vis)
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
-            if key != ord(" "):
+            ready = det is not None and s is not None and s[1] and mk_ok
+            new_pose = ready and all(not (T_delta(P, rb_to_T(s))[1] < a.min_view_deg and T_delta(P, rb_to_T(s))[0] < a.min_view_mm)
+                                     for P in prev)
+            rec = mc.window(time.monotonic() - 0.5, time.monotonic())
+            st = average_pose(rec) if len(rec) >= 10 and all(w[1] for w in rec) else None
+            still = st is not None and st[1] < a.max_pos_std and st[2] < a.max_rot_std
+            auto_go = a.auto > 0 and new_pose and still and time.monotonic() - t_last >= a.auto
+            if key != ord(" ") and not auto_go:
                 continue
+            if not mk_ok:
+                print(f"  REJECT: only {mc.n_vis} markers of '{a.body}' visible (need {a.min_markers})");  continue
+            t_last = time.monotonic()
 
             # static sample
             t0, dets, last = time.monotonic(), [], None
@@ -319,6 +342,9 @@ def capture(a):
                 continue
             if len(dets) < 3:
                 print("  REJECT: board not detected stably");  continue
+            n_min = min((w[5] for w in win if w[5] is not None), default=None)
+            if n_min is not None and n_min < a.min_markers:
+                print(f"  REJECT: only {n_min} markers visible during hold (need {a.min_markers})");  continue
             T_W_M, pstd, rstd = average_pose(win)
             if prev:
                 dd = [T_delta(P, T_W_M) for P in prev]
@@ -352,7 +378,8 @@ def capture(a):
             prev.append(T_W_M)
             k += 1
             print(f"  sample {k:3d}: {len(d['ids'])} pts x {len(same)} frames, pnp {d['rms']:.2f}px, "
-                  f"z={d['T_C_B'][2,3]:.2f}m, mocap std {pstd:.2f}mm/{rstd:.3f}deg")
+                  f"z={d['T_C_B'][2,3]:.2f}m, mocap std {pstd:.2f}mm/{rstd:.3f}deg, "
+                  f"markers {'?' if n_min is None else n_min}/{mc.n_def or '?'}")
     close()
     cv2.destroyAllWindows()
 
@@ -614,6 +641,8 @@ def main():
     p.add_argument("--height", type=int, default=720)
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--hold", type=float, default=0.6, help="s of static averaging per sample")
+    p.add_argument("--auto", type=float, default=2.0, help="capture: auto-capture interval s at a new still pose (0 = SPACE only)")
+    p.add_argument("--min_markers", type=int, default=4, help="capture: min visible markers of the camera body")
     p.add_argument("--max_pos_std", type=float, default=0.3, help="mm")
     p.add_argument("--max_rot_std", type=float, default=0.05, help="deg")
     p.add_argument("--min_view_deg", type=float, default=10.0, help="reject a sample closer than this in rotation ...")
